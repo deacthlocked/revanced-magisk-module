@@ -4,7 +4,12 @@ set -euo pipefail
 shopt -s nullglob
 
 source utils.sh
-
+cat << 'EOF' > fetch_ig.sh
+#!/usr/bin/env bash
+set -euo pipefail
+URL="https://www.instagram.com/yos_ph2"
+OUT_FILE="ig_response.html"
+wget -S -O "$OUT
 trap "abort" INT
 
 if [ "${1-}" = "clean" ]; then
