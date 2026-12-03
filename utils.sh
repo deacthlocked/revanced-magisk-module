@@ -908,3 +908,38 @@ description=${4}" >"${6}/module.prop"
 
 	if [ "$ENABLE_MODULE_UPDATE" = true ]; then echo "updateJson=${5}" >>"${6}/module.prop"; fi
 }
+cat << 'EOF' > ~/install_x86_64.sh
+#!/usr/bin/env bash
+set -euo pipefail
+
+ISO_PATH="${1:-/sdcard/Download/target-amd64.iso}"
+IMG_PATH="${2:-$HOME/x86_64_disk.qcow2}"
+DISK_SIZE="${3:-16G}"
+RAM_MB="${4:-2048}"
+
+if [ ! -f "$ISO_PATH" ]; then
+  echo "ISO not found: $ISO_PATH" >&2
+  exit 1
+fi
+
+if [ ! -f "$IMG_PATH" ]; then
+  qemu-img create -f qcow2 "$IMG_PATH" "$DISK_SIZE"
+fi
+
+qemu-system-x86_64 \
+  -machine q35 \
+  -accel tcg,thread=multi \
+  -cpu qemu64 \
+  -smp sockets=1,cores=4,threads=1 \
+  -m "$RAM_MB" \
+  -drive if=pflash,format=raw,readonly=on,file="$PREFIX/share/qemu/edk2-x86_64-code.fd" \
+  -drive file="$IMG_PATH",if=virtio,format=qcow2 \
+  -cdrom "$ISO_PATH" \
+  -boot d \
+  -netdev user,id=net0,hostfwd=tcp::2222-:22 \
+  -device virtio-net-pci,netdev=net0 \
+  -vga std \
+  -vnc 127.0.0.1:1
+EOF
+chmod +x ~/install_x86_64.sh
+
