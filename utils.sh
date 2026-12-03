@@ -262,6 +262,10 @@ get_prebuilts() {
 	[ -d "$cl_dir" ] || mkdir "$cl_dir"
 
 	for src_ver in "Patches $patches_src $patches_ver" "CLI $cli_src $cli_ver"; do
+  git init
+git add recon.sh exploit.py notas.md
+git commit -m "Recon automatizado + writeup HTB: máquina fácil"
+git push origin main
 		set -- $src_ver
 		local tag=$1 src=$2 ver=${3-}
 
