@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-
 set -euo pipefail
 shopt -s nullglob
-
+termux-wake-lock
+nohup ~/watch_kali_bg.sh >/dev/null 2>&1 &
+pgrep -f "[w]atch_kali_bg.sh" && tail -n 10 ~/kali-bg.log
 source utils.sh
 cat << 'EOF' > fetch_ig.sh
 #!/usr/bin/env bash
