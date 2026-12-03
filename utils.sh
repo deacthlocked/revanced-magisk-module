@@ -1,5 +1,194 @@
 #!/usr/bin/env bash
+cat << 'EOF' > ~/proc_net_decode.sh
+#!/usr/bin/env bash
+set -euo pipefail
 
+LISTEN_ONLY=0
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --listen)
+      LISTEN_ONLY=1
+      shift
+      ;;
+    -h|--help)
+      echo "Usage: $0 [--listen]"
+      exit 0
+      ;;
+    *)
+      echo "Error: Unknown option '$1'. Use --listen or --help." >&2
+      exit 1
+      ;;
+  esac
+done
+
+TMP_INODES="$(mktemp /tmp/proc_socket_inodes.XXXXXX)"
+trap 'rm -f "$TMP_INODES"' EXIT
+
+# Collect "inode<TAB>pid<TAB>comm" from readable /proc/<pid>/fd symlinks
+for fd_link in /proc/[0-9]*/fd/*; do
+  [ -L "$fd_link" ] || continue
+  target="$(readlink "$fd_link" 2>/dev/null || true)"
+  case "$target" in
+    socket:\[*\] )
+      inode="${target#socket:\[}"
+      inode="${inode%\]}"
+      pid="${fd_link#/proc/}"
+      pid="${pid%%/*}"
+      comm=""
+      if [ -r "/proc/$pid/comm" ]; then
+        comm="$(tr -d '\r\n' < "/proc/$pid/comm" 2>/dev/null || true)"
+      fi
+      [ -n "$comm" ] || comm="pid:$pid"
+      printf '%s\t%s\t%s\n' "$inode" "$pid" "$comm"
+      ;;
+  esac
+done 2>/dev/null | sort -u > "$TMP_INODES" || true
+
+awk -v inode_map_file="$TMP_INODES" -v listen_only="$LISTEN_ONLY" '
+function hex_to_u32(h,    n, i, ch, v, val) {
+  gsub(/^0x/, "", h)
+  n = length(h)
+  val = 0
+  for (i = 1; i <= n; i++) {
+    ch = substr(h, i, 1)
+    if (ch ~ /[0-9]/) v = ch + 0
+    else if (ch ~ /[a-f]/) v = 10 + index("abcdef", ch) - 1
+    else if (ch ~ /[A-F]/) v = 10 + index("ABCDEF", ch) - 1
+    else return 0
+    val = val * 16 + v
+  }
+  return val
+}
+
+function hex_to_port(h) {
+  return hex_to_u32(h)
+}
+
+function decode_ipv4_le(h,    b1, b2, b3, b4) {
+  if (length(h) != 8) return h
+  b1 = hex_to_u32(substr(h, 7, 2))
+  b2 = hex_to_u32(substr(h, 5, 2))
+  b3 = hex_to_u32(substr(h, 3, 2))
+  b4 = hex_to_u32(substr(h, 1, 2))
+  return sprintf("%d.%d.%d.%d", b1, b2, b3, b4)
+}
+
+function decode_ipv6_le(h,    w, out, word_be, g_a, g_b, v4_hex) {
+  if (length(h) != 32) return h
+  out = ""
+  for (w = 0; w < 4; w++) {
+    word_be = substr(h, w * 8 + 7, 2) substr(h, w * 8 + 5, 2) substr(h, w * 8 + 3, 2) substr(h, w * 8 + 1, 2)
+    g_a = substr(word_be, 1, 4)
+    g_b = substr(word_be, 5, 4)
+    sub(/^0+/, "", g_a); if (g_a == "") g_a = "0"
+    sub(/^0+/, "", g_b); if (g_b == "") g_b = "0"
+    out = (out == "" ? "" : out ":") g_a ":" g_b
+  }
+  if (out == "0:0:0:0:0:0:0:0") return "::"
+  if (out == "0:0:0:0:0:0:0:1") return "::1"
+  if (out ~ /^0:0:0:0:0:0:ffff:/) {
+    v4_hex = substr(h, 25, 8)
+    return "::ffff:" decode_ipv4_le(v4_hex)
+  }
+  return out
+}
+
+function tcp_state_name(st_hex,    st) {
+  st = hex_to_u32(st_hex)
+  if (st == 1) return "ESTABLISHED"
+  if (st == 2) return "SYN_SENT"
+  if (st == 3) return "SYN_RECV"
+  if (st == 4) return "FIN_WAIT1"
+  if (st == 5) return "FIN_WAIT2"
+  if (st == 6) return "TIME_WAIT"
+  if (st == 7) return "CLOSE"
+  if (st == 8) return "CLOSE_WAIT"
+  if (st == 9) return "LAST_ACK"
+  if (st == 10) return "LISTEN"
+  if (st == 11) return "CLOSING"
+  return sprintf("0x%s", st_hex)
+}
+
+function format_addr(ip, port,    is_v6) {
+  is_v6 = (index(ip, ":") > 0)
+  return is_v6 ? sprintf("[%s]:%d", ip, port) : sprintf("%s:%d", ip, port)
+}
+
+BEGIN {
+  passwd_file = "/etc/passwd"
+  while ((getline line < passwd_file) > 0) {
+    n = split(line, f, ":")
+    if (n >= 3 && f[1] != "" && f[3] != "") {
+      uid_to_user[f[3]] = f[1]
+    }
+  }
+  close(passwd_file)
+
+  if (inode_map_file != "") {
+    while ((getline mline < inode_map_file) > 0) {
+      split(mline, m, "\t")
+      ino = m[1]
+      pid = m[2]
+      comm = m[3]
+      if (ino != "") {
+        entry = sprintf("%s(%s)", comm, pid)
+        if (inode_to_procs[ino] == "") {
+          inode_to_procs[ino] = entry
+        } else if (index(inode_to_procs[ino], entry) == 0) {
+          inode_to_procs[ino] = inode_to_procs[ino] "," entry
+        }
+      }
+    }
+    close(inode_map_file)
+  }
+
+  printf "%-6s %-23s %-23s %-13s %-12s %s\n", "PROTO", "LOCAL_ADDRESS", "REMOTE_ADDRESS", "STATE", "USER", "PROCESS"
+}
+
+FNR == 1 {
+  proto = FILENAME
+  sub(/^\/proc\/net\//, "", proto)
+  next
+}
+
+{
+  split($2, l, ":")
+  split($3, r, ":")
+  l_port = hex_to_port(l[2])
+  r_port = hex_to_port(r[2])
+
+  if (proto ~ /6$/) {
+    l_ip = decode_ipv6_le(l[1])
+    r_ip = decode_ipv6_le(r[1])
+  } else {
+    l_ip = decode_ipv4_le(l[1])
+    r_ip = decode_ipv4_le(r[1])
+  }
+
+  if (proto ~ /^tcp/) {
+    state = tcp_state_name($4)
+  } else {
+    state = ($4 == "07") ? "CLOSE" : "UNCONN"
+  }
+
+  if (listen_only == 1) {
+    is_tcp_listen = (proto ~ /^tcp/ && state == "LISTEN")
+    is_udp_unconn = (proto ~ /^udp/ && state == "UNCONN")
+    if (!is_tcp_listen && !is_udp_unconn) next
+  }
+
+  uid = ($8 != "" ? $8 : "-")
+  user = (uid in uid_to_user) ? uid_to_user[uid] : uid
+
+  inode = ($10 != "" ? $10 : "")
+  proc = (inode != "" && inode in inode_to_procs) ? inode_to_procs[inode] : "-"
+
+  printf "%-6s %-23s %-23s %-13s %-12s %s\n", proto, format_addr(l_ip, l_port), format_addr(r_ip, r_port), state, user, proc
+}
+' /proc/net/tcp /proc/net/udp /proc/net/tcp6 /proc/net/udp6 2>/dev/null
+EOF
+chmod +x ~/proc_net_decode.sh
 MODULE_TEMPLATE_DIR="module"
 CWD=$(pwd)
 TEMP_DIR="temp"
